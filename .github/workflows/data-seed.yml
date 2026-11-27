@@ -1,0 +1,92 @@
+name: data-seed
+
+# Create the iPadOS Data seed on a macOS runner with Apple's own APFS formatter (hdiutil).
+# The Linux mkapfs image is readable by apfs-fuse but the iPadOS 27 APFS kext hangs mounting it.
+on:
+  workflow_dispatch:
+    inputs:
+      gib:
+        description: 'Data container size in GiB'
+        required: false
+        default: '14'
+  push:
+    paths:
+      - '.github/workflows/data-seed.yml'
+
+jobs:
+  seed:
+    runs-on: macos-14
+    timeout-minutes: 45
+    steps:
+      - name: Create blank APFS Data seed and pack it
+        env:
+          SEED_GIB: ${{ inputs.gib || '14' }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          python3 - <<'PY'
+          import hashlib, os, plistlib, shutil, struct, subprocess, tempfile
+          from pathlib import Path
+
+          GIB = int(os.environ.get('SEED_GIB', '14'))
+          PAGE = 4096
+          work = Path(tempfile.mkdtemp(prefix='fuxi-data-seed-'))
+          raw = work / 'data.cdr'
+          mnt = work / 'mnt'
+          mnt.mkdir()
+          try:
+              subprocess.run(['hdiutil', 'create', '-size', '%dg' % GIB, '-layout', 'NONE',
+                              '-fs', 'APFS', '-volname', 'Data', '-type', 'UDTO', '-ov', str(raw)],
+                             check=True, capture_output=True, text=True)
+              subprocess.run(['hdiutil', 'attach', '-nobrowse', '-readwrite',
+                              '-mountpoint', str(mnt), str(raw)], check=True, capture_output=True, text=True)
+              try:
+                  info = plistlib.loads(subprocess.run(['diskutil', 'info', '-plist', str(mnt)],
+                                                       check=True, capture_output=True).stdout)
+                  uuid = info.get('VolumeUUID') or info.get('DiskUUID') or ''
+                  print('volume uuid:', uuid)
+              finally:
+                  subprocess.run(['hdiutil', 'detach', str(mnt), '-force'], check=True,
+                                 capture_output=True, text=True)
+
+              # Streaming DBRDISK1 packer: 1 MiB chunks, only nonzero extents are stored.
+              logical = raw.stat().st_size
+              assert logical % PAGE == 0, logical
+              chunks = []
+              with open(raw, 'rb') as f:
+                  pos = 0
+                  while True:
+                      block = f.read(1024 * 1024)
+                      if not block:
+                          break
+                      if any(block):
+                          chunks.append((pos, block))
+                      pos += len(block)
+              header = struct.pack('<8sIIQQ', b'DBRDISK1', 1, PAGE, logical, 0) + b'\0' * (16 * len(chunks))
+              extents = bytearray()
+              offset = 32 + 16 * len(chunks)
+              cursor = 0
+              for at, block in chunks:
+                  extents += struct.pack('<QQ', at, len(block))
+                  cursor += len(block)
+              header = struct.pack('<8sIIQQ', b'DBRDISK1', 1, PAGE, logical, len(chunks)) + bytes(extents)
+              out = Path('out/owner-data.dbr')
+              with open(out, 'wb') as f:
+                  f.write(header)
+                  for at, block in chunks:
+                      f.write(block)
+              (Path('out/owner-data.dbr.uuid.txt')).write_text(uuid + '\n')
+              print('seed bytes:', out.stat().st_size)
+              print('seed sha256:', hashlib.sha256(out.read_bytes()).hexdigest())
+          finally:
+              shutil.rmtree(work, ignore_errors=True)
+          PY
+          ls -la out/
+          cat out/owner-data.dbr.uuid.txt
+          sha256sum out/owner-data.dbr | tee out/owner-data.dbr.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: owner-data-seed
+          path: out/
+          if-no-files-found: error
